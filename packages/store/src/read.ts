@@ -131,11 +131,26 @@ export interface LoadedStoredRun {
   instances: ScenarioInstance[];
 }
 
+export interface LoadStoredRunOptions {
+  /**
+   * Fetch the instances the rows reference. Default true. Pass false when the caller can
+   * rebuild them from the packs: instances are content-addressed and shared by every run
+   * of a suite, so fetching them once per run sends the same text over and over. The
+   * returned `instances` is then empty; fetch the ones the packs cannot rebuild with
+   * `loadStoredInstances`.
+   */
+  instances?: boolean;
+}
+
 /**
  * One run's rows and the instances they reference. Raw provider payloads are left
  * behind: they are the bulk of the table, and nothing that computes a rate reads them.
  */
-export async function loadStoredRun(db: Db, runId: string): Promise<LoadedStoredRun | null> {
+export async function loadStoredRun(
+  db: Db,
+  runId: string,
+  options: LoadStoredRunOptions = {},
+): Promise<LoadedStoredRun | null> {
   const [run] = await db.select({ spec: runs.spec }).from(runs).where(eq(runs.runId, runId));
   if (!run) return null;
 
@@ -178,7 +193,16 @@ export async function loadStoredRun(db: Db, runId: string): Promise<LoadedStored
     }),
   );
 
-  const hashes = [...new Set(rows.map((r) => r.instance_hash))];
+  return {
+    spec: RunSpec.parse(run.spec),
+    rows,
+    instances:
+      options.instances === false ? [] : await loadStoredInstances(db, [...new Set(rows.map((r) => r.instance_hash))]),
+  };
+}
+
+/** The stored instances with these hashes. Unknown hashes are left out, not errors. */
+export async function loadStoredInstances(db: Db, hashes: readonly string[]): Promise<ScenarioInstance[]> {
   const instanceRows = hashes.length
     ? await db
         .select({
@@ -194,13 +218,10 @@ export async function loadStoredRun(db: Db, runId: string): Promise<LoadedStored
           systemPrompt: instances.systemPrompt,
         })
         .from(instances)
-        .where(inArray(instances.hash, hashes))
+        .where(inArray(instances.hash, [...hashes]))
     : [];
 
-  return {
-    spec: RunSpec.parse(run.spec),
-    rows,
-    instances: instanceRows.map((i) =>
+  return instanceRows.map((i) =>
       ScenarioInstance.parse({
         hash: i.hash,
         template_id: i.templateId,
@@ -213,8 +234,7 @@ export async function loadStoredRun(db: Db, runId: string): Promise<LoadedStored
         options: i.options,
         system_prompt: i.systemPrompt ?? undefined,
       }),
-    ),
-  };
+  );
 }
 
 /** postgres.js returns Date; PGlite may return a string. Normalise to ISO-8601. */

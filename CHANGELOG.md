@@ -40,6 +40,15 @@ suite's prompts is called out here and ships as a new suite version.
   cache expires.
 - The run listing and the hosted-run endpoints read `suite`, packs and item count out of
   the JSONB columns in SQL, instead of fetching each run's whole `spec` and `item_order`.
+- The site rebuilds a stored run's instances from the packs, as it does for committed
+  runs, and fetches from the database only hashes the packs cannot rebuild. Instances are
+  content-addressed over their whole body; all 4,640 referenced by stored runs rebuilt
+  identically. `loadStoredRun(db, id, { instances: false })` and `loadStoredInstances` are
+  new in the store.
+- `/next` and `/answers` pick the next items, check membership and count answers in SQL,
+  instead of shipping the item order and every answered hash on each call.
+- `/api/results` responses are cached at the CDN (`s-maxage=60`,
+  `stale-while-revalidate=600`).
 
 ## 0.1.0 - 2026-11-01
 

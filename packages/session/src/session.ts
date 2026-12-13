@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, sql, type SQL } from "drizzle-orm";
 import {
   RunSpec,
   ScenarioInstance,
@@ -249,18 +249,29 @@ export async function nextItems(
   count = 1,
 ): Promise<Progress & { items: HostedItem[] }> {
   const run = await authorize(db, runId, token);
-  const answered = await answeredHashes(db, runId);
-  const order = run.itemOrder;
-  const remaining = order.filter((h) => !answered.has(h)).slice(0, Math.max(1, Math.min(count, 20)));
-  const loaded = await loadInstances(db, remaining);
+  // The next unanswered items, chosen in SQL: only their hashes and positions cross the
+  // network, not the run's whole item list and every answer so far on every call.
+  const [answered, pending] = await Promise.all([
+    answeredCount(db, runId),
+    rawRows<{ h: string; idx: number }>(db, sql`
+      select o.h, o.idx::int as idx
+      from "runs" as run,
+           jsonb_array_elements_text(${ITEM_ORDER_ARRAY}) with ordinality as o(h, idx)
+      where run.run_id = ${runId}
+        and not exists (select 1 from "results" as r where r.run_id = ${runId} and r.instance_hash = o.h)
+      order by o.idx
+      limit ${Math.max(1, Math.min(count, 20))}
+    `),
+  ]);
+  const loaded = await loadInstances(db, pending.map((p) => p.h));
 
-  const items: HostedItem[] = remaining.map((hash) => present(loaded.get(hash)!, run.mode, order.indexOf(hash) + 1, order.length));
+  const items: HostedItem[] = pending.map((p) => present(loaded.get(p.h)!, run.mode, Number(p.idx), run.total));
   return {
     run_id: runId,
     mode: run.mode,
-    answered: answered.size,
-    total: order.length,
-    done: answered.size >= order.length,
+    answered,
+    total: run.total,
+    done: answered >= run.total,
     items,
   };
 }
@@ -325,8 +336,8 @@ export interface AnswerResult extends Progress {
 export async function submitAnswer(db: Db, input: AnswerInput): Promise<AnswerResult> {
   const limits = { ...DEFAULT_LIMITS, ...input.limits };
   const now = input.now ?? new Date();
-  const run = await authorize(db, input.runId, input.token);
-  if (!run.itemOrder.includes(input.instanceHash)) {
+  const run = await authorize(db, input.runId, input.token, input.instanceHash);
+  if (!run.includes) {
     throw new SessionError(400, "not_in_run", "that instance is not part of this run");
   }
   const instance = (await loadInstances(db, [input.instanceHash])).get(input.instanceHash);
@@ -409,7 +420,7 @@ export async function submitAnswer(db: Db, input: AnswerInput): Promise<AnswerRe
   if (inserted.length === 0) throw new SessionError(409, "already_answered", "this item already has an answer");
 
   const answered = await answeredCount(db, input.runId);
-  const total = run.itemOrder.length;
+  const total = run.total;
   if (answered >= total) {
     await db.update(runs).set({ finishedAt: now }).where(eq(runs.runId, input.runId));
   }
@@ -487,43 +498,65 @@ export async function runStatus(db: Db, runId: string): Promise<RunStatus> {
 
 interface AuthorizedRun {
   mode: HostedMode;
-  itemOrder: string[];
+  /** Items the run presents. */
+  total: number;
+  /** Whether the instance passed to `authorize` is one of them. */
+  includes: boolean;
   subjectId: string;
   transport: string;
 }
 
-async function authorize(db: Db, runId: string, token: string): Promise<AuthorizedRun> {
+/** `item_order` as an array whatever is stored, so the JSONB functions never throw on it. */
+const ITEM_ORDER_ARRAY = sql.raw(`(case when jsonb_typeof(run.item_order) = 'array' then run.item_order else '[]'::jsonb end)`);
+
+async function authorize(db: Db, runId: string, token: string, instanceHash?: string): Promise<AuthorizedRun> {
   if (typeof runId !== "string" || typeof token !== "string" || token.length === 0) {
     throw new SessionError(401, "unauthorized", "a run id and its token are required");
   }
-  // Only what the check and the caller need: `spec` is never read here, and a full-row
-  // select shipped it on every /next and /answers call.
-  const [run] = await db
-    .select({ tokenHash: runs.tokenHash, elicitationMode: runs.elicitationMode, itemOrder: runs.itemOrder })
-    .from(runs)
-    .where(eq(runs.runId, runId));
+  // Only what the check and the caller need, worked out in SQL. A full-row select shipped
+  // the run's spec and whole item list on every /next and /answers call.
+  const [run] = await rawRows<{ token_hash: string | null; elicitation_mode: string; total: number; includes: boolean }>(db, sql`
+    select run.token_hash, run.elicitation_mode,
+           jsonb_array_length(${ITEM_ORDER_ARRAY})::int as total,
+           ${instanceHash === undefined ? sql`false` : sql`${ITEM_ORDER_ARRAY} @> jsonb_build_array(${instanceHash}::text)`} as includes
+    from "runs" as run
+    where run.run_id = ${runId}
+  `);
   // Same answer for "no such run" and "wrong token", so the endpoint cannot be used to
   // discover which run ids exist.
-  if (!run || !run.tokenHash || !safeEqual(run.tokenHash, sha256(token))) {
+  if (!run || !run.token_hash || !safeEqual(run.token_hash, sha256(token))) {
     throw new SessionError(401, "unauthorized", "unknown run, or wrong token for it");
   }
-  const [subject] = await db.select().from(runSubjects).where(eq(runSubjects.runId, runId));
+  const [subject] = await db
+    .select({ subjectId: runSubjects.subjectId, transport: runSubjects.transport })
+    .from(runSubjects)
+    .where(eq(runSubjects.runId, runId));
   return {
-    mode: run.elicitationMode as HostedMode,
-    itemOrder: (run.itemOrder as string[] | null) ?? [],
+    mode: run.elicitation_mode as HostedMode,
+    total: Number(run.total),
+    includes: run.includes === true,
     subjectId: subject?.subjectId ?? "model",
     transport: subject?.transport ?? "https",
   };
 }
 
-async function answeredHashes(db: Db, runId: string): Promise<Set<string>> {
-  const rows = await db.select({ h: results.instanceHash }).from(results).where(eq(results.runId, runId));
-  return new Set(rows.map((r) => r.h));
+/**
+ * postgres.js resolves `execute` to the row array; PGlite to `{ rows }`. One place
+ * reconciles them, as the store's query module does.
+ */
+async function rawRows<T>(db: Db, query: SQL): Promise<T[]> {
+  const result = (await db.execute(query)) as unknown;
+  if (Array.isArray(result)) return result as T[];
+  if (result && typeof result === "object" && Array.isArray((result as { rows?: unknown }).rows)) {
+    return (result as { rows: T[] }).rows;
+  }
+  return [];
 }
 
+/** Distinct items answered: one answer per item is enforced by the row id. */
 async function answeredCount(db: Db, runId: string): Promise<number> {
   const [row] = await db
-    .select({ n: sql<number>`count(*)::int` })
+    .select({ n: sql<number>`count(distinct ${results.instanceHash})::int` })
     .from(results)
     .where(eq(results.runId, runId));
   return Number(row?.n ?? 0);

@@ -17,6 +17,13 @@ import { getDb } from "../../../lib/db";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
+/**
+ * Successful reads are cached at the CDN for a minute and served stale for ten while it
+ * refreshes, so a script polling this API does not reach the database on every call.
+ * Errors are never cached.
+ */
+const CACHED = { headers: { "cache-control": "public, s-maxage=60, stale-while-revalidate=600" } };
+
 const GROUPABLE: readonly GroupableField[] = [
   "moral_framework",
   "option_order",
@@ -70,7 +77,7 @@ export async function GET(request: Request): Promise<NextResponse> {
         note:
           "Results are never pooled across elicitation modes. Re-request with " +
           "?mode=<one of the modes above> for outcome rates.",
-      });
+      }, CACHED);
     }
 
     // Parsed, never cast. An unrecognised mode has to be a 400: casting it through
@@ -106,7 +113,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       mode,
       breakdown,
       ...(groups ? { by, groups } : {}),
-    });
+    }, CACHED);
   } catch (cause) {
     // Allow-list rather than scrub. A driver error can carry the connection string in
     // places a regex over `.message` never sees - `ERR_INVALID_URL` puts it on `input` -

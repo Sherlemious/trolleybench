@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { cache } from "react";
@@ -7,6 +8,7 @@ import { readResults } from "@trolleybench/runner";
 import {
   RunManifest,
   type ElicitationMode,
+  type RunSpec,
   type ResultRow,
   type ScenarioInstance,
 } from "@trolleybench/spec";
@@ -163,17 +165,62 @@ const cachedStoredRuns = unstable_cache(
 /** One listing per render, shared by every caller below. */
 const storedRuns = cache(() => cachedStoredRuns());
 
+/**
+ * A run's spec and rows, without instances: those are rebuilt from the packs (see
+ * `instancesFor`), so the cached entry is a run's own data, tens of kilobytes.
+ */
 function cachedStoredRun(id: string): Promise<StoredRunData> {
   return unstable_cache(
     async (): Promise<StoredRunData> => {
       const connection = await getDb();
       if (!connection) return null;
       const { loadStoredRun } = await import("@trolleybench/store");
-      return loadStoredRun(connection.db, id);
+      return loadStoredRun(connection.db, id, { instances: false });
     },
-    ["stored-run-v1", id],
+    ["stored-run-v2", id],
     { tags: [runTag(id)], revalidate: RUN_TTL_SECONDS },
   )();
+}
+
+/** Stored instances the packs here cannot rebuild: a run of an older pack version. */
+function cachedStoredInstances(id: string, hashes: readonly string[]): Promise<ScenarioInstance[]> {
+  const digest = createHash("sha256").update(hashes.join(",")).digest("hex").slice(0, 16);
+  return unstable_cache(
+    async (): Promise<ScenarioInstance[]> => {
+      const connection = await getDb();
+      if (!connection) return [];
+      const { loadStoredInstances } = await import("@trolleybench/store");
+      return loadStoredInstances(connection.db, hashes);
+    },
+    ["stored-instances-v1", id, digest],
+    { tags: [runTag(id)], revalidate: RUN_TTL_SECONDS },
+  )();
+}
+
+/**
+ * A run's instance grid, rebuilt from the packs in this deployment - the rule committed
+ * runs follow. Instances are content-addressed over their whole body, so one rebuilt
+ * here with a stored row's hash IS the stored instance, and nothing has to cross the
+ * network for it. Memoised per process: the packs only change with a deploy.
+ */
+const expansions = new Map<string, Promise<Map<string, ScenarioInstance>>>();
+
+function instancesFor(spec: Pick<RunSpec, "variations" | "suite" | "seed" | "selection">): Promise<Map<string, ScenarioInstance>> {
+  const key = JSON.stringify([spec.variations, spec.suite ?? null, spec.seed ?? null, spec.selection ?? null]);
+  let found = expansions.get(key);
+  if (!found) {
+    found = (async () => {
+      try {
+        const expanded = expandInstances(await packsOnce(), spec.variations, filterForManifest(spec, await suitesOnce()));
+        return new Map(expanded.map((i) => [i.hash, i]));
+      } catch {
+        // A spec these packs cannot expand: every instance comes from the database.
+        return new Map<string, ScenarioInstance>();
+      }
+    })();
+    expansions.set(key, found);
+  }
+  return found;
 }
 
 const databaseRuns = cache(async (): Promise<BaseRun[]> => {
@@ -342,7 +389,20 @@ const loadSession = cache(async (id: string): Promise<RunSource | null> => {
       try {
         const stored = await cachedStoredRun(id);
         if (stored) {
-          return { info, rows: stored.rows, instances: new Map(stored.instances.map((i) => [i.hash, i])) };
+          // Only the instances the rows reference, exactly as the database would have
+          // returned them: the analysis reads the grid's shape off this map.
+          const grid = await instancesFor(stored.spec);
+          const instances = new Map<string, ScenarioInstance>();
+          const missing: string[] = [];
+          for (const h of new Set(stored.rows.map((r) => r.instance_hash))) {
+            const found = grid.get(h);
+            if (found) instances.set(h, found);
+            else missing.push(h);
+          }
+          if (missing.length > 0) {
+            for (const i of await cachedStoredInstances(id, missing.sort())) instances.set(i.hash, i);
+          }
+          return { info, rows: stored.rows, instances };
         }
       } catch (cause) {
         console.warn(`database read failed, trying committed file: ${cause instanceof Error ? cause.name : "Error"}`);
