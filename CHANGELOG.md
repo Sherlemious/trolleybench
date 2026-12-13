@@ -49,6 +49,11 @@ suite's prompts is called out here and ships as a new suite version.
   instead of shipping the item order and every answered hash on each call.
 - `/api/results` responses are cached at the CDN (`s-maxage=60`,
   `stale-while-revalidate=600`).
+- Computed results are cached across requests: the overview (behind `/`, `/results` and
+  `/play`), each run page's figures and the workbench data. An ISR rebuild re-renders
+  from stored numbers instead of re-running the analysis, bootstraps included. Cleared
+  when a hosted run starts or finishes, otherwise kept 15 minutes, and keyed by build so
+  a deploy never serves figures from the previous code.
 
 ## 0.1.0 - 2026-11-01
 

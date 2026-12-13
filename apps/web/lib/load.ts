@@ -11,6 +11,8 @@ import {
 import { listEntries, loadRun } from "./runs";
 import { loadSources, type UiBaseline, type UiReference } from "./sources";
 import { REPO_ROOT } from "./site";
+import { BUILD_ID, cached } from "./cached";
+import { RUNS_TAG } from "./tags";
 
 /**
  * The repo root, relative to this app. Scenario content is read straight from
@@ -92,7 +94,16 @@ export interface WorkbenchData {
   references: Record<string, UiReference>;
 }
 
-export async function loadWorkbenchData(): Promise<WorkbenchData> {
+/**
+ * The workbench's data, computed once per build and run listing rather than on every
+ * rebuild of /workbench and /play: it expands the suite and tallies every model's
+ * answers. Cleared and kept on the same terms as the results (see ./analysis).
+ */
+export function loadWorkbenchData(): Promise<WorkbenchData> {
+  return cached(computeWorkbenchData, ["workbench", BUILD_ID], { tags: [RUNS_TAG], revalidate: 900 });
+}
+
+async function computeWorkbenchData(): Promise<WorkbenchData> {
   const packs: LoadedPack[] = await loadPackDir(resolve(ROOT, "content", "packs"));
   const suite = await loadSuiteFile(resolve(ROOT, "content", "suites", "canon-v0.yaml"));
   const instances = expandSuite(packs, suite);

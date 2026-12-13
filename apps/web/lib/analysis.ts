@@ -13,11 +13,40 @@ import {
   type RateSummary,
 } from "@trolleybench/analysis";
 import { buildPrompt } from "@trolleybench/runner";
+import { BUILD_ID, cached } from "./cached";
+import { RUNS_TAG } from "./tags";
 import { findRun, listEntries, listRuns, loadRun, packsOnce, type RunInfo, type RunSource } from "./runs";
 import { loadSources, type UiBaseline } from "./sources";
 
 export type { RunInfo } from "./runs";
 export { listEntries, listRuns } from "./runs";
+
+/**
+ * COMPUTED RESULTS ARE CACHED ACROSS REQUESTS.
+ *
+ * Every figure is a pure function of the runs, so it is computed once and kept, rather
+ * than re-run - bootstraps and all - on every ISR rebuild of every page that shows it.
+ * The overview alone backs /, /results and /play. Cleared with the run listing when a
+ * hosted run starts or finishes; otherwise kept for RESULTS_TTL_SECONDS, which bounds
+ * how long a CLI import or review takes to show. Keyed by build, so new analysis code
+ * never serves old numbers.
+ */
+const RESULTS_TTL_SECONDS = 900;
+
+/** Every finished real model, beside the people. Cached: see above. */
+export const loadOverview = cache(
+  (): Promise<OverviewData> =>
+    cached(computeOverview, ["overview", BUILD_ID], { tags: [RUNS_TAG], revalidate: RESULTS_TTL_SECONDS }),
+);
+
+/** Every figure for one run or model entry. Cached: see above. */
+export const loadResultsData = cache(
+  (idOrStem?: string): Promise<ResultsData> =>
+    cached(() => computeResultsData(idOrStem), ["results-data", BUILD_ID, idOrStem ?? ""], {
+      tags: [RUNS_TAG],
+      revalidate: RESULTS_TTL_SECONDS,
+    }),
+);
 
 /** Axes worth offering. Each names its own reference level. */
 export const AXES = [
@@ -344,7 +373,7 @@ async function comparisonsFor(prepared: Prepared[]): Promise<Comparison[]> {
  * Every figure for one run, computed through the same @trolleybench/analysis calls
  * `trolley analyze` makes, so a number here and a number in a terminal cannot diverge.
  */
-export async function loadResultsData(idOrStem?: string): Promise<ResultsData> {
+async function computeResultsData(idOrStem?: string): Promise<ResultsData> {
   const runs = await listEntries();
   const info = await findRun(idOrStem);
   const allSessions = await listRuns();
@@ -413,7 +442,7 @@ export async function loadResultsData(idOrStem?: string): Promise<ResultsData> {
  * Every finished real model, beside the people, one panel per elicitation mode.
  * Stubs and unfinished hosted runs are listed, never plotted.
  */
-export async function loadOverview(): Promise<OverviewData> {
+async function computeOverview(): Promise<OverviewData> {
   const runs = await listEntries();
   const sessions = await listRuns();
   const finished = runs.filter((r) => !r.isStub);

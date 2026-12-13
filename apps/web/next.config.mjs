@@ -54,4 +54,9 @@ export default {
   },
   // Lets a production build run beside `next dev` without the two fighting over .next.
   distDir: process.env.NEXT_DIST_DIR || ".next",
+  // Keys computed results in the data cache to this build (lib/cached.ts), so a deploy
+  // never serves figures computed by the previous deploy's code.
+  env: {
+    TROLLEYBENCH_BUILD_ID: process.env.VERCEL_GIT_COMMIT_SHA || `local-${Date.now()}`,
+  },
 };
