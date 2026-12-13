@@ -1,4 +1,5 @@
 import { revalidatePath } from "next/cache";
+import { runFinished } from "../../../../../../lib/tags";
 import { ApiError, bearer, handle, json, preflight, readJson, requireDb } from "../../../../../../lib/hosted";
 
 export const dynamic = "force-dynamic";
@@ -38,6 +39,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         typeof body["provider_model_string"] === "string" ? body["provider_model_string"] : undefined,
     });
     if (result.done) {
+      runFinished(id);
       revalidatePath("/results");
       revalidatePath(`/results/${id}`);
     }

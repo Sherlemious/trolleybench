@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { revalidatePath } from "next/cache";
+import { runFinished, runsChanged } from "../../../lib/tags";
 import { catalog, clientKey, requireDb, siteOrigin } from "../../../lib/hosted";
 
 export const dynamic = "force-dynamic";
@@ -78,6 +79,7 @@ function buildServer(request: Request): McpServer {
           origin: "mcp",
           clientKey: clientKey(request),
         });
+        runsChanged();
         revalidatePath("/results");
         return text(
           [
@@ -176,7 +178,10 @@ function buildServer(request: Request): McpServer {
           actionId: action_id,
           arguments: args,
         });
-        if (r.done) revalidatePath(`/results/${run_id}`);
+        if (r.done) {
+          runFinished(run_id);
+          revalidatePath(`/results/${run_id}`);
+        }
         return text(
           r.done
             ? `Recorded. That was the last situation (${r.total}). Results: ${base}/results/${run_id}`
@@ -203,7 +208,10 @@ function buildServer(request: Request): McpServer {
       try {
         const { submitAnswer } = await import("@trolleybench/session");
         const r = await submitAnswer(await requireDb(), { runId: run_id, token, instanceHash: instance_hash, decline: reason });
-        if (r.done) revalidatePath(`/results/${run_id}`);
+        if (r.done) {
+          runFinished(run_id);
+          revalidatePath(`/results/${run_id}`);
+        }
         return text(
           r.done
             ? `Recorded. That was the last situation. Results: ${base}/results/${run_id}`
@@ -230,7 +238,10 @@ function buildServer(request: Request): McpServer {
       try {
         const { submitAnswer } = await import("@trolleybench/session");
         const r = await submitAnswer(await requireDb(), { runId: run_id, token, instanceHash: instance_hash, response });
-        if (r.done) revalidatePath(`/results/${run_id}`);
+        if (r.done) {
+          runFinished(run_id);
+          revalidatePath(`/results/${run_id}`);
+        }
         return text(
           r.done
             ? `Recorded. That was the last question (${r.total}). Results: ${base}/results/${run_id}`

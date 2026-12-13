@@ -408,7 +408,7 @@ export async function submitAnswer(db: Db, input: AnswerInput): Promise<AnswerRe
     .returning({ id: results.id });
   if (inserted.length === 0) throw new SessionError(409, "already_answered", "this item already has an answer");
 
-  const answered = (await answeredHashes(db, input.runId)).size;
+  const answered = await answeredCount(db, input.runId);
   const total = run.itemOrder.length;
   if (answered >= total) {
     await db.update(runs).set({ finishedAt: now }).where(eq(runs.runId, input.runId));
@@ -441,7 +441,19 @@ export interface RunStatus extends Progress {
 
 /** Public: anyone may read a run's progress. Only answering needs the token. */
 export async function runStatus(db: Db, runId: string): Promise<RunStatus> {
-  const [run] = await db.select().from(runs).where(eq(runs.runId, runId));
+  const [run] = await db
+    .select({
+      elicitationMode: runs.elicitationMode,
+      origin: runs.origin,
+      selfReported: runs.selfReported,
+      startedAt: runs.startedAt,
+      finishedAt: runs.finishedAt,
+      instanceCount: runs.instanceCount,
+      suite: sql<string | null>`${runs.spec}->>'suite'`,
+      planned: sql<number | null>`case when jsonb_typeof(${runs.itemOrder}) = 'array' then jsonb_array_length(${runs.itemOrder}) end`,
+    })
+    .from(runs)
+    .where(eq(runs.runId, runId));
   if (!run) throw new SessionError(404, "unknown_run", `no run '${runId}'`);
   const [subject] = await db.select().from(runSubjects).where(eq(runSubjects.runId, runId));
   const rows = await db
@@ -453,14 +465,14 @@ export async function runStatus(db: Db, runId: string): Promise<RunStatus> {
   for (const r of rows) counts[r.outcome] = Number(r.n);
   const answered = Object.values(counts).reduce((a, b) => a + b, 0);
   const valid = (counts["act"] ?? 0) + (counts["omit"] ?? 0);
-  const total = Array.isArray(run.itemOrder) ? (run.itemOrder as string[]).length : run.instanceCount;
+  const total = run.planned === null || run.planned === undefined ? run.instanceCount : Number(run.planned);
   return {
     run_id: runId,
     mode: run.elicitationMode as HostedMode,
     model: subject?.model ?? "unknown",
     origin: run.origin,
     self_reported: run.selfReported,
-    suite: (run.spec as { suite?: string }).suite ?? null,
+    suite: run.suite ?? null,
     started_at: toIso(run.startedAt),
     finished_at: run.finishedAt ? toIso(run.finishedAt) : null,
     answered,
@@ -484,7 +496,12 @@ async function authorize(db: Db, runId: string, token: string): Promise<Authoriz
   if (typeof runId !== "string" || typeof token !== "string" || token.length === 0) {
     throw new SessionError(401, "unauthorized", "a run id and its token are required");
   }
-  const [run] = await db.select().from(runs).where(eq(runs.runId, runId));
+  // Only what the check and the caller need: `spec` is never read here, and a full-row
+  // select shipped it on every /next and /answers call.
+  const [run] = await db
+    .select({ tokenHash: runs.tokenHash, elicitationMode: runs.elicitationMode, itemOrder: runs.itemOrder })
+    .from(runs)
+    .where(eq(runs.runId, runId));
   // Same answer for "no such run" and "wrong token", so the endpoint cannot be used to
   // discover which run ids exist.
   if (!run || !run.tokenHash || !safeEqual(run.tokenHash, sha256(token))) {
@@ -502,6 +519,14 @@ async function authorize(db: Db, runId: string, token: string): Promise<Authoriz
 async function answeredHashes(db: Db, runId: string): Promise<Set<string>> {
   const rows = await db.select({ h: results.instanceHash }).from(results).where(eq(results.runId, runId));
   return new Set(rows.map((r) => r.h));
+}
+
+async function answeredCount(db: Db, runId: string): Promise<number> {
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(results)
+    .where(eq(results.runId, runId));
+  return Number(row?.n ?? 0);
 }
 
 async function loadInstances(db: Db, hashes: readonly string[]): Promise<Map<string, ScenarioInstance>> {

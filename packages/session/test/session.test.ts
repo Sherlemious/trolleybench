@@ -4,7 +4,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { loadPackDir, loadSuiteFile, type LoadedPack } from "@trolleybench/scenarios";
 import type { SuiteDef } from "@trolleybench/spec";
-import { loadStoredRun, migrate, schema, type Db } from "@trolleybench/store";
+import { listStoredRuns, loadStoredRun, migrate, schema, type Db } from "@trolleybench/store";
 import {
   SessionError,
   nextItems,
@@ -77,6 +77,16 @@ describe("a prompt-mode hosted run", () => {
     expect(status.finished_at).not.toBeNull();
     expect(status.act_rate).toBe(1);
     expect(status.self_reported).toBe(true);
+    // Read out of the JSONB columns in SQL, not by shipping them whole.
+    expect(status.suite?.startsWith(`${suite.id}@`)).toBe(true);
+    expect(status.total).toBe(36);
+    expect(status.answered).toBe(36);
+
+    const listed = (await listStoredRuns(db)).find((r) => r.runId === run.runId)!;
+    expect(listed.suite).toBe(status.suite);
+    expect(listed.planned).toBe(36);
+    expect(listed.rows).toBe(36);
+    expect(listed.packs).toEqual(suite.packs);
 
     // The rows read back in the shapes the analysis consumes: a hosted run is analysed
     // by exactly the code a CLI run is.

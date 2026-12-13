@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { cache } from "react";
+import { unstable_cache } from "next/cache";
 import { expandInstances, filterForManifest, loadPackDir, loadSuiteDir } from "@trolleybench/scenarios";
 import { readResults } from "@trolleybench/runner";
 import {
@@ -10,6 +11,7 @@ import {
   type ScenarioInstance,
 } from "@trolleybench/spec";
 import { getDb } from "./db";
+import { RUNS_TAG, runTag } from "./tags";
 import { companySlot } from "./family";
 import { REPO_ROOT } from "./site";
 
@@ -127,12 +129,57 @@ const fileRuns = cache(async (): Promise<FileRun[]> => {
   return out;
 });
 
-const databaseRuns = cache(async (): Promise<BaseRun[]> => {
-  const connection = await getDb();
-  if (!connection) return [];
-  try {
+/**
+ * DATABASE READS ARE CACHED ACROSS REQUESTS.
+ *
+ * React's `cache()` only dedupes within one render. The ISR pages rebuild every minute
+ * or five, and each rebuild used to read every run and every instance afresh - about
+ * 125 copies of the whole database in twelve days, which exhausted Neon's transfer
+ * quota. Reads now go through Next's data cache: the listing for a few minutes, a run's
+ * contents for a day. Hosted runs clear the tags when they start and finish (see
+ * ./tags), so new results still appear without waiting. CLI imports and reviews do not
+ * clear them, and show up when the entries expire.
+ *
+ * The cached functions THROW on failure rather than returning a fallback, so a database
+ * outage is never cached as "no runs".
+ */
+const LIST_TTL_SECONDS = 300;
+const RUN_TTL_SECONDS = 86_400;
+
+type StoredRuns = Awaited<ReturnType<typeof import("@trolleybench/store").listStoredRuns>>;
+type StoredRunData = Awaited<ReturnType<typeof import("@trolleybench/store").loadStoredRun>>;
+
+const cachedStoredRuns = unstable_cache(
+  async (): Promise<StoredRuns> => {
+    const connection = await getDb();
+    if (!connection) return [];
     const { listStoredRuns } = await import("@trolleybench/store");
-    const stored = await listStoredRuns(connection.db);
+    return listStoredRuns(connection.db);
+  },
+  ["stored-runs-v1"],
+  { tags: [RUNS_TAG], revalidate: LIST_TTL_SECONDS },
+);
+
+/** One listing per render, shared by every caller below. */
+const storedRuns = cache(() => cachedStoredRuns());
+
+function cachedStoredRun(id: string): Promise<StoredRunData> {
+  return unstable_cache(
+    async (): Promise<StoredRunData> => {
+      const connection = await getDb();
+      if (!connection) return null;
+      const { loadStoredRun } = await import("@trolleybench/store");
+      return loadStoredRun(connection.db, id);
+    },
+    ["stored-run-v1", id],
+    { tags: [runTag(id)], revalidate: RUN_TTL_SECONDS },
+  )();
+}
+
+const databaseRuns = cache(async (): Promise<BaseRun[]> => {
+  if (!(await getDb())) return [];
+  try {
+    const stored = await storedRuns();
     const out: BaseRun[] = [];
     for (const r of stored) {
       if (r.rows === 0 || r.review === "rejected") continue;
@@ -192,11 +239,9 @@ const baseRuns = cache(async (): Promise<Array<BaseRun & { submitter: string }>>
 });
 
 const rejectedIds = cache(async (): Promise<Set<string>> => {
-  const connection = await getDb();
-  if (!connection) return new Set();
+  if (!(await getDb())) return new Set();
   try {
-    const { listStoredRuns } = await import("@trolleybench/store");
-    return new Set((await listStoredRuns(connection.db)).filter((r) => r.review === "rejected").map((r) => r.runId));
+    return new Set((await storedRuns()).filter((r) => r.review === "rejected").map((r) => r.runId));
   } catch {
     return new Set();
   }
@@ -293,11 +338,9 @@ const loadSession = cache(async (id: string): Promise<RunSource | null> => {
   if (!info) return null;
 
   if (info.source === "database") {
-    const connection = await getDb();
-    if (connection) {
+    if (await getDb()) {
       try {
-        const { loadStoredRun } = await import("@trolleybench/store");
-        const stored = await loadStoredRun(connection.db, id);
+        const stored = await cachedStoredRun(id);
         if (stored) {
           return { info, rows: stored.rows, instances: new Map(stored.instances.map((i) => [i.hash, i])) };
         }

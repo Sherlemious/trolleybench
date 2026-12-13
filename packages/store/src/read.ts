@@ -55,6 +55,9 @@ export interface StoredRun {
 }
 
 export async function listStoredRuns(db: Db): Promise<StoredRun[]> {
+  // Only the three facts the listing needs are taken out of the JSONB columns, in SQL.
+  // Selecting `spec` and `item_order` whole shipped every run's full spec and item list
+  // on every page render, and that transfer is what exhausted the database's quota.
   const runRows = await db
     .select({
       runId: runs.runId,
@@ -63,10 +66,11 @@ export async function listStoredRuns(db: Db): Promise<StoredRun[]> {
       finishedAt: runs.finishedAt,
       toolVersion: runs.toolVersion,
       instanceCount: runs.instanceCount,
-      spec: runs.spec,
+      suite: sql<string | null>`${runs.spec}->>'suite'`,
+      packs: sql<unknown>`${runs.spec}->'selection'->'packs'`,
       origin: runs.origin,
       selfReported: runs.selfReported,
-      itemOrder: runs.itemOrder,
+      planned: sql<number | null>`case when jsonb_typeof(${runs.itemOrder}) = 'array' then jsonb_array_length(${runs.itemOrder}) end`,
       review: runs.review,
       clientHash: runs.clientHash,
       // Qualified by hand: inside a correlated subquery, Drizzle renders an outer column
@@ -97,13 +101,13 @@ export async function listStoredRuns(db: Db): Promise<StoredRun[]> {
     finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,
     toolVersion: r.toolVersion,
     instanceCount: r.instanceCount,
-    suite: (r.spec as { suite?: string } | null)?.suite ?? null,
-    packs: (r.spec as { selection?: { packs?: string[] } } | null)?.selection?.packs ?? [],
+    suite: r.suite ?? null,
+    packs: Array.isArray(r.packs) ? (r.packs as string[]) : [],
     subjects: byRun.get(r.runId) ?? [],
     rows: Number(r.rows),
     origin: r.origin,
     selfReported: r.selfReported,
-    planned: Array.isArray(r.itemOrder) ? r.itemOrder.length : r.instanceCount,
+    planned: r.planned === null || r.planned === undefined ? r.instanceCount : Number(r.planned),
     review: r.review,
     clientHash: r.clientHash,
   }));
@@ -176,7 +180,21 @@ export async function loadStoredRun(db: Db, runId: string): Promise<LoadedStored
 
   const hashes = [...new Set(rows.map((r) => r.instance_hash))];
   const instanceRows = hashes.length
-    ? await db.select().from(instances).where(inArray(instances.hash, hashes))
+    ? await db
+        .select({
+          hash: instances.hash,
+          templateId: instances.templateId,
+          templateVersion: instances.templateVersion,
+          packId: instances.packId,
+          factors: instances.factors,
+          variation: instances.variation,
+          narrative: instances.narrative,
+          question: instances.question,
+          options: instances.options,
+          systemPrompt: instances.systemPrompt,
+        })
+        .from(instances)
+        .where(inArray(instances.hash, hashes))
     : [];
 
   return {

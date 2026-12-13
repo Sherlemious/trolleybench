@@ -1,4 +1,5 @@
 import { revalidatePath } from "next/cache";
+import { runsChanged } from "../../../../lib/tags";
 import { catalog, clientKey, handle, json, preflight, readJson, requireDb, siteOrigin } from "../../../../lib/hosted";
 
 export const dynamic = "force-dynamic";
@@ -26,6 +27,7 @@ export async function POST(request: Request) {
       clientKey: clientKey(request),
     });
     const base = siteOrigin(request);
+    runsChanged();
     revalidatePath("/results");
     return json(
       {
